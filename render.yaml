@@ -1,0 +1,24 @@
+# Render Blueprint for Downify backend (Docker runtime ensures FFmpeg + Deno + yt-dlp EJS)
+services:
+  - type: web
+    name: downify-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: FRONTEND_URL
+        sync: false # Set to your deployed Vercel URL, e.g. https://downify.vercel.app
+      - key: ALLOWED_ORIGINS
+        value: ""
+      - key: DOWNLOAD_DIR
+        value: /tmp/downify_downloads
+      - key: MAX_DURATION_SECONDS
+        value: "3600"
+      - key: SOCKET_TIMEOUT_SECONDS
+        value: "30"
+      - key: DEFAULT_MP3_BITRATE
+        value: "192"

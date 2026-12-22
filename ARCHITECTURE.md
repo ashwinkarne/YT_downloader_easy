@@ -1,82 +1,54 @@
 # Downify Architecture
 
-## High-level flow
+## Overview
 
-1. The user pastes a video URL into the React interface.
-2. React sends the URL to Flask's metadata endpoint.
-3. Flask validates the request and uses yt-dlp to retrieve metadata and available formats.
-4. React displays the returned metadata and format choices.
-5. The user selects an available format.
-6. React sends the URL and selected format information to Flask.
-7. Flask validates the selection, downloads the media with yt-dlp, and uses FFmpeg when merging or conversion is required.
-8. Flask streams/returns the resulting file as an attachment.
-9. Temporary artifacts are removed after the response lifecycle completes.
+Downify uses a clean two-tier architecture with no database or persistent media storage:
 
-## Components
+- **Frontend (`frontend/`)**: React + Vite SPA hosted on Vercel. Communicates exclusively with the FastAPI backend through the centralized `VITE_API_BASE_URL` configuration in `src/config/api.js`.
+- **Backend (`backend/`)**: FastAPI service hosted as a Docker Web Service on Render (with FFmpeg, Deno, and `yt-dlp-ejs` installed).
 
-### Frontend
-- URL input and validation feedback.
-- Video metadata display.
-- Video/audio format selector.
-- Download action and honest progress/loading state.
-- API client module for Flask requests.
+## High-level request flow
 
-### Backend
-- Flask application and API routes.
-- Request validation.
-- yt-dlp service for metadata and extraction.
-- FFmpeg integration through yt-dlp post-processing or a controlled subprocess where needed.
-- Temporary-file management and download response handling.
+1. User pastes a YouTube video link into the React interface.
+2. Frontend validates the URL format locally for fast feedback (`src/utils/formatters.js`).
+3. Frontend calls `POST /api/video-info` via `src/services/api.js` using `API_ENDPOINTS.videoInfo`.
+4. FastAPI validates and normalizes the URL to `https://www.youtube.com/watch?v=<VIDEO_ID>` (`utils/validators.py`) to block SSRF and unsupported domains.
+5. `services/ytdlp_service.py` fetches real metadata and formats via `yt-dlp` inside FastAPI's threadpool (`run_in_threadpool`), skipping DRM-protected, storyboard, and restricted entries.
+6. Frontend renders metadata and separates actual **Video** and **Audio** format options into two tabs.
+7. User selects a format and output container (`mp4`/`mkv`/`webm`/`original` for video; `original`/`mp3`/`m4a` for audio) and clicks Download.
+8. Frontend calls `POST /api/download`.
+9. FastAPI creates an isolated temporary directory (`utils/cleanup.py`), **re-fetches** formats from `yt-dlp`, verifies the client's `format_id` and media type, checks duration/size limits, downloads with `yt-dlp`, merges separate streams or converts audio via FFmpeg when requested, and returns a `FileResponse`.
+10. A Starlette `BackgroundTask` removes the per-request temporary directory after the response finishes (and on errors). Startup also sweeps any stale `downify_*` directories.
+11. Frontend reads the streamed response with `ReadableStream` to display real transfer percentage when `Content-Length` is known (otherwise an honest indeterminate state), then triggers a browser file download via a temporary object URL.
 
-## API contract (initial proposal)
+## Module responsibilities
 
-### `POST /api/video-info`
+### Frontend (`frontend/src/`)
+- `config/api.js`: Single source of truth for `VITE_API_BASE_URL` and endpoint URLs.
+- `services/api.js`: Fetch wrappers for `/api/video-info` and `/api/download`, error parsing, streaming download progress tracking, and `triggerBrowserDownload`.
+- `utils/formatters.js`: Client-side YouTube URL validation, duration/byte/codec formatting, and RFC 5987 `Content-Disposition` filename parsing.
+- `pages/HomePage.jsx`: Coordinates state, disables duplicate requests, manages tabs and selected formats.
+- `components/`: Focused, presentational components (`Header`, `UrlForm`, `VideoCard`, `FormatTabs`, `StatusBanner`).
 
-Request:
+### Backend (`backend/`)
+- `app.py`: FastAPI app setup, lifespan cleanup hook, narrow CORS from env config, global exception handler (prevents leaking tracebacks).
+- `config.py`: Loads `.env` via `python-dotenv` into an immutable `Settings` dataclass.
+- `routes/api.py`: Pydantic request schemas, `/api/health`, `/api/video-info`, `/api/download`.
+- `services/ytdlp_service.py`: All `yt-dlp` extraction, format normalization/deduplication, validation against fetched formats, FFmpeg merge/conversion orchestration, and safe error mapping.
+- `utils/validators.py`: YouTube host/ID allowlist validation, format ID validation, cross-platform filename sanitization, RFC 5987 header generation.
+- `utils/cleanup.py`: Safe creation/deletion of per-request temp directories restricted within `DOWNLOAD_DIR`, plus stale directory purging.
 
-```json
-{
-  "url": "https://www.youtube.com/watch?v=VIDEO_ID"
-}
-```
+## Security controls
 
-Response should include:
-- `title`
-- `thumbnail` (when available)
-- `uploader` or channel name (when available)
-- `duration` (when available)
-- `formats`: an array of actual available format options
+- **SSRF protection:** Only `http`/`https` URLs on allowlisted YouTube hosts with strict 11-character video IDs are accepted, and all URLs are rewritten to canonical `https://www.youtube.com/watch?v=<id>`.
+- **Format integrity:** Client `format_id` values must pass regex validation AND exist inside the freshly extracted `yt-dlp` format list with matching media type.
+- **Filesystem safety:** `yt-dlp` writes only to `media.%(ext)s` inside a `mkdtemp(prefix="downify_")` directory. Video titles are sanitized only for the HTTP `Content-Disposition` header and never used as filesystem paths.
+- **Information hiding:** Internal paths, raw tracebacks, and server configuration are never returned to clients.
+- **Access controls:** DRM formats (`has_drm`), private, members-only, age-restricted, and live-stream downloads are refused rather than bypassed.
+- **CORS:** Restricted to `FRONTEND_URL` and optional `ALLOWED_ORIGINS`; wildcard `*` origins are stripped.
 
-Each format should expose only available, useful fields, such as:
-- `format_id`
-- `media_type` (`video`, `audio`, or `combined`)
-- `ext`
-- `resolution` / `height`
-- `fps`
-- `abr` / `tbr`
-- `filesize` or `filesize_approx`
-- `has_audio` / `has_video` when reliably known
+## Deployment topology
 
-### `POST /api/download`
-
-Request should identify:
-- URL
-- selected format ID or a safe format selector
-- media type
-- requested output container/codec when supported
-
-Response:
-- A file attachment with a safe filename and correct content type.
-- A clear JSON error response if the download cannot be completed before the response begins.
-
-The backend must re-fetch or otherwise validate the selected format against the URL. Never assume a client-provided format ID is valid.
-
-## Operational considerations
-
-- Format availability is dynamic and may change.
-- Video and audio may be separate streams and require merging.
-- FFmpeg must be installed and discoverable by the backend process.
-- yt-dlp may require a supported JavaScript runtime and its EJS components, depending on the current extractor requirements.
-- Large files and slow networks require sensible timeouts and resource limits.
-- Temporary files must be isolated per request and cleaned up after success, failure, or client disconnect where possible.
-- For production, consider a job/queue architecture only if real usage requires it; do not add it prematurely.
+- **Vercel** serves the static Vite build (`frontend/dist`) and injects `VITE_API_BASE_URL` at build time.
+- **Render** builds `backend/Dockerfile` (Python 3.12 + FFmpeg + Deno + `yt-dlp[default]` + `yt-dlp-ejs`) and serves FastAPI via Uvicorn on `$PORT`.
+- Free-tier constraints (ephemeral disk, 512 MB RAM, cold starts, timeouts) are mitigated by strict duration/filesize limits and immediate per-request cleanup.
