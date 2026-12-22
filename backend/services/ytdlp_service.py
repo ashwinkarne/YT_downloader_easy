@@ -279,7 +279,49 @@ def _build_audio_format_entry(fmt: Dict[str, Any]) -> Dict[str, Any]:
     return entry
 
 
-def _dedupe_and_sort_video_formats(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _normalize_lang(lang: Any) -> Optional[str]:
+    if not lang or not isinstance(lang, str):
+        return None
+    cleaned = lang.strip().lower().replace("_", "-")
+    return cleaned or None
+
+
+def _audio_track_priority(
+    fmt: Dict[str, Any],
+    default_language: Optional[str] = None,
+) -> Tuple[int, int, int, int]:
+    """Rank audio tracks so original/default audio beats dubbed tracks without hardcoding any language."""
+    note = str(fmt.get("format_note") or "").lower()
+    is_dubbed_or_desc = any(token in note for token in ("dubbed", "descriptive", "audio description"))
+    is_not_dubbed = 0 if is_dubbed_or_desc else 1
+    is_original_note = 1 if (not is_dubbed_or_desc and ("original" in note or "(default)" in note)) else 0
+
+    raw_pref = fmt.get("language_preference")
+    if isinstance(raw_pref, bool) or raw_pref is None:
+        lang_pref = -1
+    else:
+        try:
+            lang_pref = int(raw_pref)
+        except (TypeError, ValueError):
+            lang_pref = -1
+
+    norm_default = _normalize_lang(default_language)
+    fmt_lang = _normalize_lang(fmt.get("language"))
+    lang_match = 0
+    if norm_default and fmt_lang:
+        if fmt_lang == norm_default:
+            lang_match = 2
+        elif fmt_lang.split("-")[0] == norm_default.split("-")[0]:
+            lang_match = 1
+
+    return (is_original_note, lang_pref, is_not_dubbed, lang_match)
+
+
+def _dedupe_and_sort_video_formats(
+    entries: List[Dict[str, Any]],
+    raw_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    default_language: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     best_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     for entry in entries:
@@ -295,9 +337,19 @@ def _dedupe_and_sort_video_formats(entries: List[Dict[str, Any]]) -> List[Dict[s
         if current is None:
             best_by_key[key] = entry
             continue
-        # Keep the entry with more complete metadata / higher bitrate
-        cur_score = (current.get("filesize") is not None, current.get("tbr") or 0)
-        new_score = (entry.get("filesize") is not None, entry.get("tbr") or 0)
+        cur_lang_score = (
+            _audio_track_priority(raw_by_id.get(current["format_id"], {}), default_language)
+            if raw_by_id and current.get("has_audio")
+            else (0, -1, 1, 0)
+        )
+        new_lang_score = (
+            _audio_track_priority(raw_by_id.get(entry["format_id"], {}), default_language)
+            if raw_by_id and entry.get("has_audio")
+            else (0, -1, 1, 0)
+        )
+        # Prefer original/default audio on combined formats, then more complete metadata / higher bitrate
+        cur_score = (cur_lang_score, current.get("filesize") is not None, current.get("tbr") or 0)
+        new_score = (new_lang_score, entry.get("filesize") is not None, entry.get("tbr") or 0)
         if new_score > cur_score:
             best_by_key[key] = entry
 
@@ -318,7 +370,11 @@ def _dedupe_and_sort_video_formats(entries: List[Dict[str, Any]]) -> List[Dict[s
     return result
 
 
-def _dedupe_and_sort_audio_formats(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _dedupe_and_sort_audio_formats(
+    entries: List[Dict[str, Any]],
+    raw_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    default_language: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     best_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     for entry in entries:
@@ -332,13 +388,25 @@ def _dedupe_and_sort_audio_formats(entries: List[Dict[str, Any]]) -> List[Dict[s
         if current is None:
             best_by_key[key] = entry
             continue
-        # Prefer standard (non-DRC) audio, then entries with exact filesize, then higher bitrate
+        cur_lang_score = (
+            _audio_track_priority(raw_by_id.get(current["format_id"], {}), default_language)
+            if raw_by_id
+            else (0, -1, 1, 0)
+        )
+        new_lang_score = (
+            _audio_track_priority(raw_by_id.get(entry["format_id"], {}), default_language)
+            if raw_by_id
+            else (0, -1, 1, 0)
+        )
+        # Prefer original/default language first, then non-DRC audio, exact filesize, and higher bitrate
         cur_score = (
+            cur_lang_score,
             not str(current.get("format_id", "")).endswith("-drc"),
             current.get("filesize") is not None,
             current.get("abr") or current.get("tbr") or 0,
         )
         new_score = (
+            new_lang_score,
             not str(entry.get("format_id", "")).endswith("-drc"),
             entry.get("filesize") is not None,
             entry.get("abr") or entry.get("tbr") or 0,
@@ -357,13 +425,50 @@ def _dedupe_and_sort_audio_formats(entries: List[Dict[str, Any]]) -> List[Dict[s
     return result
 
 
-def _build_format_lists(raw_formats: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _filter_preferred_audio_formats(
+    raw_audio_formats: List[Dict[str, Any]],
+    default_language: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Keep only the original/default language audio formats when multiple languages exist."""
+    if len(raw_audio_formats) <= 1:
+        return raw_audio_formats
+
+    scored = [(_audio_track_priority(fmt, default_language), fmt) for fmt in raw_audio_formats]
+    max_priority = max(priority for priority, _fmt in scored)
+
+    # Check whether metadata actually distinguishes an original/default/matching track.
+    has_distinct_priority = any(priority != max_priority for priority, _fmt in scored)
+    if not has_distinct_priority:
+        return raw_audio_formats
+
+    best_fmt = next(fmt for priority, fmt in scored if priority == max_priority)
+    winner_lang = _normalize_lang(best_fmt.get("language"))
+
+    filtered = [
+        fmt
+        for priority, fmt in scored
+        if priority == max_priority
+        or (
+            winner_lang is not None
+            and _normalize_lang(fmt.get("language")) == winner_lang
+            and priority[2] == 1  # not dubbed/descriptive
+        )
+    ]
+    return filtered or raw_audio_formats
+
+
+def _build_format_lists(
+    raw_formats: List[Dict[str, Any]],
+    default_language: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     video_entries: List[Dict[str, Any]] = []
-    audio_entries: List[Dict[str, Any]] = []
+    raw_audio_formats: List[Dict[str, Any]] = []
+    raw_by_id: Dict[str, Dict[str, Any]] = {}
 
     for fmt in raw_formats:
         if not _is_usable_format(fmt):
             continue
+        raw_by_id[str(fmt["format_id"])] = fmt
         vcodec = _clean_codec(fmt.get("vcodec"))
         acodec = _clean_codec(fmt.get("acodec"))
 
@@ -373,11 +478,14 @@ def _build_format_lists(raw_formats: List[Dict[str, Any]]) -> Tuple[List[Dict[st
                 continue
             video_entries.append(_build_video_format_entry(fmt))
         elif acodec is not None:
-            audio_entries.append(_build_audio_format_entry(fmt))
+            raw_audio_formats.append(fmt)
+
+    preferred_audio = _filter_preferred_audio_formats(raw_audio_formats, default_language=default_language)
+    audio_entries = [_build_audio_format_entry(fmt) for fmt in preferred_audio]
 
     return (
-        _dedupe_and_sort_video_formats(video_entries),
-        _dedupe_and_sort_audio_formats(audio_entries),
+        _dedupe_and_sort_video_formats(video_entries, raw_by_id=raw_by_id, default_language=default_language),
+        _dedupe_and_sort_audio_formats(audio_entries, raw_by_id=raw_by_id, default_language=default_language),
     )
 
 
@@ -385,7 +493,8 @@ def get_video_info(url: str) -> Dict[str, Any]:
     """Fetch metadata and actual available video/audio format options for a YouTube URL."""
     info = _fetch_raw_info(url)
     raw_formats = info.get("formats") or []
-    video_formats, audio_formats = _build_format_lists(raw_formats)
+    default_language = _normalize_lang(info.get("language"))
+    video_formats, audio_formats = _build_format_lists(raw_formats, default_language=default_language)
 
     if not video_formats and not audio_formats:
         raise MediaServiceError(
@@ -410,7 +519,11 @@ def get_video_info(url: str) -> Dict[str, Any]:
     }
 
 
-def _select_companion_audio(raw_formats: List[Dict[str, Any]], target_ext: str) -> Optional[Dict[str, Any]]:
+def _select_companion_audio(
+    raw_formats: List[Dict[str, Any]],
+    target_ext: str,
+    default_language: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     candidates = [
         fmt
         for fmt in raw_formats
@@ -421,7 +534,8 @@ def _select_companion_audio(raw_formats: List[Dict[str, Any]], target_ext: str) 
     if not candidates:
         return None
 
-    def score(fmt: Dict[str, Any]) -> Tuple[int, int, float]:
+    def score(fmt: Dict[str, Any]) -> Tuple[Tuple[int, int, int, int], int, int, float]:
+        track_priority = _audio_track_priority(fmt, default_language)
         ext = (fmt.get("ext") or "").lower()
         codec_fam = _codec_family(_clean_codec(fmt.get("acodec")))
         compat = 0
@@ -433,7 +547,7 @@ def _select_companion_audio(raw_formats: List[Dict[str, Any]], target_ext: str) 
             compat = 2 if ext in {"m4a", "webm", "opus"} else 1
         non_drc = 0 if str(fmt.get("format_id", "")).endswith("-drc") else 1
         bitrate = float(fmt.get("abr") or fmt.get("tbr") or 0)
-        return (compat, non_drc, bitrate)
+        return (track_priority, compat, non_drc, bitrate)
 
     return max(candidates, key=score)
 
@@ -523,7 +637,8 @@ def download_media(
             target_ext = norm_output_format
 
         if not has_audio:
-            companion_audio = _select_companion_audio(raw_formats, target_ext)
+            default_language = _normalize_lang(info.get("language"))
+            companion_audio = _select_companion_audio(raw_formats, target_ext, default_language=default_language)
             if companion_audio is not None:
                 if not ffmpeg_ok:
                     raise MediaServiceError(

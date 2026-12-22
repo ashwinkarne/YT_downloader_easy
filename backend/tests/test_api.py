@@ -14,7 +14,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app import app
-from services.ytdlp_service import _build_format_lists
+from services.ytdlp_service import _build_format_lists, _select_companion_audio
 from utils.cleanup import create_request_temp_dir, remove_directory_safely
 from utils.validators import (
     build_content_disposition,
@@ -119,6 +119,77 @@ class TestFormatExtraction:
         ]
         _video_formats, audio_formats = _build_format_lists(raw_formats)
         assert [f["format_id"] for f in audio_formats] == ["140"]
+
+    def test_prefers_original_audio_over_higher_bitrate_dubbed_tracks(self) -> None:
+        raw_formats = [
+            {
+                "format_id": "140-20", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+                "abr": 129.478, "language": "ta", "language_preference": -1, "format_note": "Tamil, medium",
+            },
+            {
+                "format_id": "140-23", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+                "abr": 129.475, "language": "en-US", "language_preference": 10,
+                "format_note": "English (US) original (default), medium",
+            },
+            {
+                "format_id": "251-22", "ext": "webm", "vcodec": "none", "acodec": "opus",
+                "abr": 134.444, "language": "id", "language_preference": -1, "format_note": "Indonesian, medium",
+            },
+            {
+                "format_id": "251-drc", "ext": "webm", "vcodec": "none", "acodec": "opus",
+                "abr": 125.299, "language": "en-US", "language_preference": 10,
+                "format_note": "English (US) original (default), medium, DRC",
+            },
+            {
+                "format_id": "251-23", "ext": "webm", "vcodec": "none", "acodec": "opus",
+                "abr": 125.304, "language": "en-US", "language_preference": 10,
+                "format_note": "English (US) original (default), medium",
+            },
+        ]
+        _video_formats, audio_formats = _build_format_lists(raw_formats, default_language="en-US")
+        assert [f["format_id"] for f in audio_formats] == ["140-23", "251-23"]
+
+        companion_mp4 = _select_companion_audio(raw_formats, "mp4", default_language="en-US")
+        assert companion_mp4 is not None and companion_mp4["format_id"] == "140-23"
+
+        companion_webm = _select_companion_audio(raw_formats, "webm", default_language="en-US")
+        assert companion_webm is not None and companion_webm["format_id"] == "251-23"
+
+    def test_language_agnostic_selects_non_english_original_and_beats_container_preference(self) -> None:
+        raw_formats = [
+            {
+                "format_id": "140-0", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+                "abr": 130.0, "language": "en", "language_preference": -1, "format_note": "English, medium",
+            },
+            {
+                "format_id": "251-1", "ext": "webm", "vcodec": "none", "acodec": "opus",
+                "abr": 124.0, "language": "ta", "language_preference": 10, "format_note": "Tamil original (default), medium",
+            },
+        ]
+        companion = _select_companion_audio(raw_formats, "mp4", default_language="ta")
+        assert companion is not None and companion["format_id"] == "251-1"
+
+    def test_fallback_when_no_language_metadata_present(self) -> None:
+        raw_formats = [
+            {"format_id": "139", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.5", "abr": 48.0},
+            {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.0},
+        ]
+        companion = _select_companion_audio(raw_formats, "mp4", default_language=None)
+        assert companion is not None and companion["format_id"] == "140"
+
+    def test_dubbed_note_loses_even_with_matching_language(self) -> None:
+        raw_formats = [
+            {
+                "format_id": "140-0", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+                "abr": 130.0, "language": "en", "language_preference": 10, "format_note": "English (auto-dubbed)",
+            },
+            {
+                "format_id": "140-1", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+                "abr": 128.0, "language": "ja", "language_preference": 5, "format_note": "Japanese original (default)",
+            },
+        ]
+        companion = _select_companion_audio(raw_formats, "mp4", default_language="ja")
+        assert companion is not None and companion["format_id"] == "140-1"
 
 
 class TestCleanupHelper:
