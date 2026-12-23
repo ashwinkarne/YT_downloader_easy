@@ -24,7 +24,6 @@ Built with **React + Vite**, **FastAPI**, **yt-dlp**, and **FFmpeg**. No databas
 - **Backend:** Python 3.12+ (compatible with 3.14), FastAPI, Uvicorn, Pydantic, `python-dotenv`
 - **Media extraction:** `yt-dlp` Python API + `yt-dlp-ejs`
 - **Merging / conversion:** FFmpeg + Deno JavaScript runtime (for `yt-dlp` EJS extraction)
-- **Deployment:** Vercel (frontend) & Render (backend via Docker)
 - **Database:** None
 
 ## Project Structure
@@ -97,9 +96,13 @@ ffmpeg -version
 deno --version
 ```
 
-## Local Development Setup (Windows PowerShell)
+## How to Run Locally (Windows PowerShell)
 
-### 1. Backend (FastAPI)
+> Downify is designed to run **locally** on your machine. YouTube commonly blocks unauthenticated `yt-dlp` requests from shared cloud/datacenter IPs (such as Render).
+
+### 1. Run the Server (Backend — FastAPI)
+
+Open a terminal in the project root:
 
 ```powershell
 cd backend
@@ -113,11 +116,11 @@ uvicorn app:app --reload --host 127.0.0.1 --port 8000
 
 > If `py` is not recognized on your machine, call your installed `python.exe` directly (for example: `python -m venv .venv`).
 
-The backend runs at `http://localhost:8000` (health check: `http://localhost:8000/api/health`).
+The server runs at `http://localhost:8000` (health check: `http://localhost:8000/api/health`).
 
-### 2. Frontend (React + Vite)
+### 2. Run the Client (Frontend — React + Vite)
 
-Open a second terminal:
+Open a **second** terminal in the project root:
 
 ```powershell
 cd frontend
@@ -126,7 +129,23 @@ Copy-Item .env.example .env
 npm run dev
 ```
 
-The frontend runs at `http://localhost:5173`.
+The client runs at `http://localhost:5173`.
+
+### Already Installed? (Quick Restart)
+
+If you have already installed dependencies and created the `.env` files before, just run:
+
+- **Terminal 1 (Server):**
+  ```powershell
+  cd backend
+  .\.venv\Scripts\Activate.ps1
+  uvicorn app:app --reload --host 127.0.0.1 --port 8000
+  ```
+- **Terminal 2 (Client):**
+  ```powershell
+  cd frontend
+  npm run dev
+  ```
 
 ### 3. Run Tests & Production Build
 
@@ -155,14 +174,14 @@ Never commit real `.env` files. Both `frontend/.env` and `backend/.env` are excl
 | --- | --- | --- |
 | `VITE_API_BASE_URL` | `http://localhost:8000` | Base URL of the FastAPI backend (no trailing slash). Public client-side variable — never put secrets here. |
 
-All frontend requests read this value through `frontend/src/config/api.js`. To point to a deployed Render backend, update only `VITE_API_BASE_URL` in your Vercel environment variables and redeploy.
+All frontend requests read this value through `frontend/src/config/api.js`.
 
 ### Backend (`backend/.env`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ENVIRONMENT` | `development` | `development` or `production` (disables `/docs` in production). |
-| `FRONTEND_URL` | `http://localhost:5173` | Primary allowed CORS origin (your Vercel URL in production). |
+| `FRONTEND_URL` | `http://localhost:5173` | Primary allowed CORS origin. |
 | `ALLOWED_ORIGINS` | `""` | Optional comma-separated list of extra allowed origins. |
 | `DOWNLOAD_DIR` | `downloads` | Root directory for per-request temporary folders. |
 | `MAX_DURATION_SECONDS` | `7200` | Maximum video duration permitted for download (`0` disables). |
@@ -266,45 +285,3 @@ Request:
   - Audio: `"original"`, `"mp3"`, or `"m4a"` (when converting from another container)
 
 Response (`200 OK`): binary file stream with `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Length`, and `X-Content-Type-Options: nosniff`. Errors before streaming return JSON `{ "detail": "..." }` with an appropriate HTTP status code (`400`, `403`, `404`, `413`, `422`, `429`, `500`, `502`, `504`).
-
-## Deployment
-
-### Frontend — Vercel
-
-1. Import the repository into Vercel.
-2. Set **Root Directory** to `frontend`.
-3. Confirm settings (also defined in `frontend/vercel.json`):
-   - **Framework Preset:** Vite
-   - **Build Command:** `npm run build`
-   - **Output Directory:** `dist`
-4. Add environment variable:
-   - `VITE_API_BASE_URL` = `https://your-backend.onrender.com` (no trailing slash)
-5. Deploy.
-
-### Backend — Render (Docker)
-
-Because Render's default Python runtime does **not** include FFmpeg or Deno, this repository provides `backend/Dockerfile` and a root `render.yaml` Blueprint. The Docker image installs:
-
-- Python 3.12 slim
-- `ffmpeg`
-- `deno` (JavaScript runtime for `yt-dlp` EJS)
-- `yt-dlp[default]`, `yt-dlp-ejs`, and all dependencies from `backend/requirements.txt`
-
-To deploy on Render:
-
-1. Create a **New Web Service** from this repository (or use **Blueprint** to read `render.yaml`).
-2. Select **Docker** runtime with **Root Directory** `backend`.
-3. Health Check Path: `/api/health`.
-4. Set environment variables in the Render dashboard:
-   - `ENVIRONMENT=production`
-   - `FRONTEND_URL=https://your-frontend.vercel.app`
-   - `DOWNLOAD_DIR=/tmp/downify_downloads`
-   - `MAX_DURATION_SECONDS=3600`
-5. Deploy. The container runs `uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000}`.
-
-#### Important Render Free-Tier Limitations
-
-- Free-tier instances sleep after inactivity, so the first request can take 30–60+ seconds to wake up.
-- Ephemeral disk, RAM (512 MB), and request timeouts limit large downloads and heavy FFmpeg merges/conversions. Keep `MAX_DURATION_SECONDS` conservative on the free tier (`render.yaml` defaults to 60 min).
-- Keep `yt-dlp` and `yt-dlp-ejs` updated regularly, as YouTube delivery formats change over time.
-- Shared cloud IP addresses may occasionally encounter rate limits or bot checks from YouTube; Downify does not bypass authentication or access controls.
